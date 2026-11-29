@@ -6,6 +6,8 @@
 #   - checks that the VS Code server and the extensions of the talk are in the `vscode` volume,
 #     and fills it when needed (full run only): opens step-11 in a VS Code dev container, to be closed afterwards,
 #   - reports leftover demo containers.
+# The dev container CLI runs with the host's Node, or, when the host has no Node, in a small helper
+# image (node + docker CLI) that talks to the same daemon through the context socket.
 # The working tree is not touched: each step is exported with `git archive` into a temporary folder.
 #
 # Usage:
@@ -29,7 +31,13 @@ ALL_STEPS=()
 for n in 01 02 03 04 05 06 07 08 10 11 12; do ALL_STEPS+=("${PREFIX}step-$n"); done
 TEMPLATE="ghcr.io/philippart-s/dev-containers-template-talk/$TEMPLATE_ID:latest"
 PULL_IMAGES=(postgres:18)
-DEVCONTAINER_CLI=(npx -y @devcontainers/cli)
+# The dev container CLI is a Node app that shells out to `docker`/`docker compose`. When the host has no
+# Node, it runs in a small helper image that talks to the same daemon through the context socket, with the
+# same workspace paths. The talk registries allow anonymous pulls, so no host docker config is mounted.
+HOST_NODE=true
+command -v npx > /dev/null 2>&1 || HOST_NODE=false
+NODE_CLI_IMAGE=dev-containers-talk/prepare-node:latest
+NODE_CLI_SOCK=""
 
 REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 # Fixed path: for compose configs (step-08) the CLI names an extra image after the folder path,
@@ -48,6 +56,36 @@ ok()    { printf '  ✅ %s\n' "$*"; }
 warn()  { printf '  ⚠️  %s\n' "$*"; }
 fail()  { printf '  ❌ %s\n' "$*"; }
 
+# The CLI helper image, built once: node + docker CLI (buildx/compose plugins) + the dev container CLI.
+# PREPARE_NODE_REBUILD=1 rebuilds it (refreshes the CLI version).
+ensure_node_image() {
+  if docker image inspect "$NODE_CLI_IMAGE" > /dev/null 2>&1 && [ -z "${PREPARE_NODE_REBUILD:-}" ]; then
+    return 0
+  fi
+  info "Helper image $NODE_CLI_IMAGE (node + docker CLI)"
+  docker build -t "$NODE_CLI_IMAGE" - <<'EOF'
+FROM node:22
+COPY --from=docker:27.3.1-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:27.3.1-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+RUN npm install -g @devcontainers/cli
+EOF
+}
+
+# The dev container CLI: the host's Node when there is one, otherwise the helper image. Its workspace
+# paths must be the host's (same daemon, so the same folders for the containers it creates).
+devcontainer_cli() {
+  if $HOST_NODE; then
+    npx -y @devcontainers/cli "$@"
+    return
+  fi
+  docker run --rm -i \
+    -v "$NODE_CLI_SOCK:/var/run/docker.sock" \
+    -e DOCKER_HOST=unix:///var/run/docker.sock \
+    -v "${TMP_ROOT%/}:${TMP_ROOT%/}" \
+    "$NODE_CLI_IMAGE" \
+    devcontainer "$@"
+}
+
 check_environment() {
   info "Container engine"
   if ! docker info > /dev/null 2>&1; then
@@ -55,11 +93,24 @@ check_environment() {
     exit 1
   fi
   ok "context $(docker context show), $(docker info --format '{{.OperatingSystem}}, {{.NCPU}} CPUs')"
-  if ! command -v npx > /dev/null 2>&1; then
-    fail "npx not found (Node.js is needed to run the dev container CLI)"
-    exit 1
+  if $HOST_NODE; then
+    ok "dev container CLI $("devcontainer_cli" --version 2>/dev/null)"
+  else
+    # No Node on the host: the helper needs the daemon's unix socket and the workspace root, on the same
+    # path as on the host.
+    local ctx_host
+    ctx_host=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)
+    case "$ctx_host" in
+      unix://*) NODE_CLI_SOCK="${ctx_host#unix://}" ;;
+      *) fail "no Node on the host and the context $(docker context show) is not a unix socket ($ctx_host): the CLI cannot run in a helper container"; exit 1 ;;
+    esac
+    if [ ! -S "$NODE_CLI_SOCK" ]; then
+      fail "no Node on the host and the context socket $NODE_CLI_SOCK is missing (context: $(docker context show))"
+      exit 1
+    fi
+    ensure_node_image || { fail "helper image $NODE_CLI_IMAGE, context: $(docker context show)"; exit 1; }
+    ok "dev container CLI in $NODE_CLI_IMAGE $("devcontainer_cli" --version 2>/dev/null)"
   fi
-  ok "dev container CLI $("${DEVCONTAINER_CLI[@]}" --version 2>/dev/null)"
 
   info "Branches"
   git -C "$REPO_ROOT" fetch -q origin || warn "git fetch failed, using local branches"
@@ -80,7 +131,7 @@ build() {
   shift 2
   start=$(date +%s)
   # stable image name: each run replaces the previous image instead of adding a new vsc-<folder>-<hash> one
-  "${DEVCONTAINER_CLI[@]}" build --workspace-folder "$dir" --image-name "dev-containers-talk/$label:prepare" "$@" > "$WORK_DIR/$label.log" 2>&1
+  devcontainer_cli build --workspace-folder "$dir" --image-name "dev-containers-talk/$label:prepare" "$@" > "$WORK_DIR/$label.log" 2>&1
   report "$label" $? "$start"
 }
 
@@ -117,8 +168,8 @@ warm_step10_image() {
   [ -f "$dir/.devcontainer/image/devcontainer.json" ] || return 0
   info "Build cache of the image built live in ${PREFIX}step-10 (from its dev container)"
   start=$(date +%s)
-  "${DEVCONTAINER_CLI[@]}" up --workspace-folder "$dir" --id-label "$id_label" --skip-post-create > "$WORK_DIR/$label.log" 2>&1 &&
-    "${DEVCONTAINER_CLI[@]}" exec --workspace-folder "$dir" --id-label "$id_label" bash -lc \
+  devcontainer_cli up --workspace-folder "$dir" --id-label "$id_label" --skip-post-create > "$WORK_DIR/$label.log" 2>&1 &&
+    devcontainer_cli exec --workspace-folder "$dir" --id-label "$id_label" bash -lc \
       "devcontainer build --workspace-folder . --config .devcontainer/image/devcontainer.json --image-name dev-containers-talk/$label:prepare" \
       >> "$WORK_DIR/$label.log" 2>&1
   rc=$?
@@ -131,7 +182,7 @@ warm_template() {
   local label="${PREFIX}step-09-template"
   local dir="$WORK_DIR/$label"
   mkdir -p "$dir"
-  if ! "${DEVCONTAINER_CLI[@]}" templates apply -t "$TEMPLATE" -w "$dir" -a "$TEMPLATE_ARGS" > "$WORK_DIR/$label-apply.log" 2>&1; then
+  if ! devcontainer_cli templates apply -t "$TEMPLATE" -w "$dir" -a "$TEMPLATE_ARGS" > "$WORK_DIR/$label-apply.log" 2>&1; then
     fail "template apply, log: $WORK_DIR/$label-apply.log"
     FAILURES+=("$label")
     return

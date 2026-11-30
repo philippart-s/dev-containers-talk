@@ -2,6 +2,8 @@
 # Prepares the demo machine before the talk:
 #   - checks the container engine (Rancher Desktop) and the tools,
 #   - warms the Docker build cache of each step, of the image built live in step-10 and of the step-09 template,
+#   - pins the feature versions in `.devcontainer/devcontainer-lock.json`, the lockfile VS Code reads at
+#     every open, so that opening a step reuses the layers just warmed,
 #   - pulls the images used outside of a build (postgres for step-08),
 #   - checks that the VS Code server and the extensions of the talk are in the `vscode` volume,
 #     and fills it when needed (full run only): a scratch container (no VS Code) downloads the current
@@ -45,6 +47,12 @@ NODE_CLI_IMAGE=dev-containers-talk/prepare-node:latest
 NODE_CLI_SOCK=""
 
 REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
+# Features lockfile: the dev container CLI always reads it, so VS Code uses it at every open, while the
+# warm-up never saw it (each step is exported with `git archive`). A floating tag such as `java:1` could
+# then resolve to a different version on each side, and every feature layer was rebuilt at the open
+# (~40s per step). The warm-up now owns the file: a full run re-pins it to the versions of the day, a
+# partial run keeps the pins of the steps it does not rebuild. Gitignored: machine state, not talk content.
+LOCKFILE="$REPO_ROOT/.devcontainer/devcontainer-lock.json"
 # Fixed path: for compose configs (step-08) the CLI names an extra image after the folder path,
 # a stable path makes each run replace that image instead of adding a new one.
 TMP_ROOT="${TMPDIR:-/tmp}"
@@ -127,6 +135,33 @@ check_environment() {
   done
 }
 
+# Copies the lockfile into an exported folder, next to every configuration: the CLI looks for it in the
+# folder of the configuration, not of the workspace (step-10 has a second one for the image it builds live).
+seed_lockfile() {
+  local dir=$1 config
+  [ -f "$LOCKFILE" ] || return 0
+  while IFS= read -r config; do
+    cp "$LOCKFILE" "$(dirname "$config")/devcontainer-lock.json"
+  done < <(find "$dir" -name devcontainer.json)
+}
+
+# Merges the lockfiles written by the build (the CLI writes them next to the configuration) into the one
+# of the repository.
+# Already pinned versions win: they are the ones that drove the build. Collected after each step, so the
+# next steps are resolved with the versions of the previous ones.
+collect_lockfile() {
+  local dir=$1 lock merged files=()
+  while IFS= read -r lock; do files+=("$lock"); done < <(find "$dir" -name devcontainer-lock.json)
+  [ ${#files[@]} -gt 0 ] || return 0
+  if ! command -v jq > /dev/null 2>&1; then
+    warn "jq not found: feature versions not pinned for VS Code"
+    return 0
+  fi
+  [ -f "$LOCKFILE" ] && files+=("$LOCKFILE")
+  merged=$(jq -s '{features: (map(.features // {}) | add // {})}' "${files[@]}") || { warn "lockfile merge failed"; return 0; }
+  printf '%s\n' "$merged" > "$LOCKFILE"
+}
+
 # $1: label, $2: folder to build, then extra arguments for `devcontainer build`
 build() {
   local label=$1 dir=$2 start rc
@@ -156,7 +191,9 @@ warm_steps() {
     git -C "$REPO_ROOT" rev-parse -q --verify "$step" > /dev/null || continue
     mkdir -p "$WORK_DIR/$step"
     git -C "$REPO_ROOT" archive "$step" | tar -x -C "$WORK_DIR/$step"
+    seed_lockfile "$WORK_DIR/$step"
     build "$step" "$WORK_DIR/$step"
+    collect_lockfile "$WORK_DIR/$step"
   done
 }
 
@@ -169,6 +206,7 @@ warm_step10_image() {
   local id_label="dev-containers-talk.prepare=step-10"
   [ -f "$dir/.devcontainer/image/devcontainer.json" ] || return 0
   info "Build cache of the image built live in ${PREFIX}step-10 (from its dev container)"
+  seed_lockfile "$dir"
   start=$(date +%s)
   devcontainer_cli up --workspace-folder "$dir" --id-label "$id_label" --skip-post-create > "$WORK_DIR/$label.log" 2>&1 &&
     devcontainer_cli exec --workspace-folder "$dir" --id-label "$id_label" bash -lc \
@@ -176,6 +214,7 @@ warm_step10_image() {
       >> "$WORK_DIR/$label.log" 2>&1
   rc=$?
   docker rm -f $(docker ps -aq --filter "label=$id_label") > /dev/null 2>&1
+  collect_lockfile "$dir"
   report "$label" $rc "$start"
 }
 
@@ -189,7 +228,9 @@ warm_template() {
     FAILURES+=("$label")
     return
   fi
+  seed_lockfile "$dir"
   build "$label" "$dir"
+  collect_lockfile "$dir"
 }
 
 pull_images() {
@@ -320,6 +361,8 @@ else
 fi
 
 check_environment
+# Full run: re-pin every feature to the version of the day (a partial run keeps the pins of the other steps)
+if $FULL; then rm -f "$LOCKFILE"; fi
 warm_steps
 warm_step10_image
 if $FULL; then
@@ -341,6 +384,11 @@ check_leftovers
 
 info "Summary"
 printf '  %s\n' "${SUMMARY[@]}"
+if [ -f "$LOCKFILE" ] && command -v jq > /dev/null 2>&1; then
+  echo
+  info "Features pinned for VS Code (.devcontainer/devcontainer-lock.json)"
+  jq -r '.features | to_entries[] | "  \(.key) → \(.value.version)"' "$LOCKFILE"
+fi
 if $VSCODE_TODO; then
   echo
   echo "  VS Code cache incomplete: ${TALK_VARIANT:+TALK_VARIANT=$TALK_VARIANT }./bin/prepare-talk.sh --vscode (or one rehearsal in VS Code)"

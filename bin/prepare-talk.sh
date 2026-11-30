@@ -4,7 +4,8 @@
 #   - warms the Docker build cache of each step, of the image built live in step-10 and of the step-09 template,
 #   - pulls the images used outside of a build (postgres for step-08),
 #   - checks that the VS Code server and the extensions of the talk are in the `vscode` volume,
-#     and fills it when needed (full run only): opens step-11 in a VS Code dev container, to be closed afterwards,
+#     and fills it when needed (full run only): a scratch container (no VS Code) downloads the current
+#     server and the extensions into the volume,
 #   - reports leftover demo containers.
 # The dev container CLI runs with the host's Node, or, when the host has no Node, in a small helper
 # image (node + docker CLI) that talks to the same daemon through the context socket.
@@ -19,12 +20,16 @@
 set -uo pipefail
 
 # step-00 has no configuration (created live), step-01 holds its result; step-09 is the template, warmed apart
-# VSCODE_EXTENSIONS: extensions VS Code installs in the dev containers, cached in the `vscode` volume
+# VSCODE_EXTENSIONS: the extensions of the variant's dev containers; VSCODE_CACHE_EXTENSIONS: everything that
+# must be in the `vscode` volume (the talk's extensions + their dependencies, resolved by VS Code at install)
 case "${TALK_VARIANT:-java}" in
   java) PREFIX="";     TEMPLATE_ID=java-coding; TEMPLATE_ARGS='{"imageVariant":"bullseye"}'
-        VSCODE_EXTENSIONS=(vscjava.vscode-java-pack jbangdev.jbang-vscode) ;;
+        VSCODE_EXTENSIONS=(vscjava.vscode-java-pack jbangdev.jbang-vscode)
+        VSCODE_CACHE_EXTENSIONS=(vscjava.vscode-java-pack jbangdev.jbang-vscode redhat.java vscjava.vscode-gradle \
+          vscjava.vscode-java-debug vscjava.vscode-java-dependency vscjava.vscode-java-test vscjava.vscode-maven) ;;
   php)  PREFIX="php/"; TEMPLATE_ID=php-coding;  TEMPLATE_ARGS='{"imageVariant":"noble"}'
-        VSCODE_EXTENSIONS=(bmewburn.vscode-intelephense-client xdebug.php-debug) ;;
+        VSCODE_EXTENSIONS=(bmewburn.vscode-intelephense-client xdebug.php-debug)
+        VSCODE_CACHE_EXTENSIONS=(bmewburn.vscode-intelephense-client xdebug.php-debug) ;;
   *) echo "❌ Unknown TALK_VARIANT: $TALK_VARIANT (java or php)"; exit 1 ;;
 esac
 ALL_STEPS=()
@@ -44,9 +49,6 @@ REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 # a stable path makes each run replace that image instead of adding a new one.
 TMP_ROOT="${TMPDIR:-/tmp}"
 WORK_DIR="${TMP_ROOT%/}/dev-containers-talk-prepare"
-# Kept after the run: it is the workspace of the dev container opened by --vscode
-VSCODE_DIR="${TMP_ROOT%/}/dev-containers-talk-vscode"
-VSCODE_TIMEOUT=900
 rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
 FAILURES=()
 SUMMARY=()
@@ -220,7 +222,7 @@ vscode_cache_missing() {
   if [ -z "$probe" ]; then echo "(no local image to read the volume)"; return; fi
   content=$(docker run --rm --entrypoint ls -v vscode:/v "$probe" -1 /v/vscode-server/bin/linux-arm64 /v/vscode-server/extensionsCache 2>/dev/null)
   grep -qx "$commit" <<< "$content" || echo "VS Code server $commit"
-  for ext in "${VSCODE_EXTENSIONS[@]}"; do
+  for ext in "${VSCODE_CACHE_EXTENSIONS[@]}"; do
     grep -q "^$ext-" <<< "$content" || echo "$ext"
   done
 }
@@ -232,40 +234,62 @@ check_vscode_cache() {
   read -r version commit < <("$code" --version | head -2 | tr '\n' ' ')
   missing=$(vscode_cache_missing "$commit")
   if [ -z "$missing" ]; then
-    ok "VS Code $version server and extensions (${VSCODE_EXTENSIONS[*]})"
+    ok "VS Code $version server and ${#VSCODE_CACHE_EXTENSIONS[@]} extensions"
   else
     warn "missing for VS Code $version: $(tr '\n' ',' <<< "$missing" | sed 's/,$//; s/,/, /g')"
     VSCODE_TODO=true
   fi
 }
 
-# Opens step-11 (its image carries every extension of the variant) in a VS Code dev container,
-# then waits until the server and the extensions are in the `vscode` volume.
+# Fills the `vscode` volume without opening VS Code: the CLI helper image (node, curl, tar) downloads the
+# current VS Code server and the variant's extensions into the volume, in the layout the remote-containers
+# extension expects, so the server skips every download (it finds them through --extensions-download-dir):
+#   /vscode/vscode-server/bin/linux-arm64/<commit>/   the server
+#   /vscode/vscode-server/extensionsCache/            the .vsix files, named <id>-<version>
 fill_vscode_cache() {
-  info "Filling the VS Code cache with ${PREFIX}step-11"
-  local code version commit dir hex waited=0 missing
+  info "Filling the VS Code cache (vscode volume)"
+  local code version commit missing arch start ext_args=()
   code=$(code_cli) || { fail "VS Code CLI not found"; return 1; }
   read -r version commit < <("$code" --version | head -2 | tr '\n' ' ')
   missing=$(vscode_cache_missing "$commit")
-  if [ -z "$missing" ]; then ok "already complete for VS Code $version"; return; fi
-  dir="$VSCODE_DIR/${PREFIX}step-11"
-  rm -rf "$dir" && mkdir -p "$dir"
-  git -C "$REPO_ROOT" archive "${PREFIX}step-11" | tar -x -C "$dir" || { fail "${PREFIX}step-11: local branch not found"; return 1; }
-  # Undocumented URI scheme of the Dev Containers extension: dev-container+<JSON in hex>/<folder in the container>.
-  # The Docker context must be in the JSON: opened this way, the extension skips its own context detection
-  # and falls back to the `default` context (/var/run/docker.sock, absent with Rancher Desktop).
-  hex=$(printf '{"hostPath":"%s","localDocker":false,"settings":{"context":"%s"}}' "$dir" "$(docker context show)" | xxd -p | tr -d '\n')
-  "$code" --new-window --folder-uri "vscode-remote://dev-container+$hex/workspaces/$(basename "$dir")"
-  echo "  VS Code opens ${PREFIX}step-11 in a dev container, waiting for: $(tr '\n' ',' <<< "$missing" | sed 's/,$//; s/,/, /g')"
-  while [ -n "$missing" ] && [ $waited -lt $VSCODE_TIMEOUT ]; do
-    sleep 10; waited=$((waited + 10))
-    missing=$(vscode_cache_missing "$commit")
-  done
+  if [ -z "$missing" ]; then ok "already complete for VS Code $version"; return 0; fi
+  case "$(uname -m)" in
+    arm64)  arch=arm64 ;;
+    x86_64) arch=x64 ;;
+    *) fail "unsupported host architecture $(uname -m)"; return 1 ;;
+  esac
+  ensure_node_image || { fail "helper image $NODE_CLI_IMAGE"; return 1; }
+  warn "missing for VS Code $version: $(tr '\n' ',' <<< "$missing" | sed 's/,$//; s/,/, /g')"
+  for ext in "${VSCODE_EXTENSIONS[@]}"; do ext_args+=(--install-extension "$ext"); done
+  start=$(date +%s)
+  if ! docker run --rm -v vscode:/v "$NODE_CLI_IMAGE" bash -c '
+    set -e
+    commit="$1"; arch="$2"; shift 2
+    dest="/v/vscode-server/bin/linux-$arch/$commit"
+    if [ ! -x "$dest/bin/code-server" ]; then
+      url="https://update.code.visualstudio.com/commit:$commit/server-linux-$arch/stable"
+      echo "Downloading the VS Code server (commit $commit, linux-$arch)..."
+      curl -fsL --retry 2 -D /tmp/headers.txt -o /tmp/server.tar.gz "$url"
+      sha=$(tr -d "\r" < /tmp/headers.txt | grep -i "^x-sha256:" | head -1 | cut -d" " -f2 || true)
+      if [ -n "$sha" ]; then
+        [ "$(sha256sum /tmp/server.tar.gz | cut -d" " -f1)" = "$sha" ] || { echo "SHA256 mismatch for the VS Code server"; exit 1; }
+      fi
+      mkdir -p "$dest"
+      tar --strip-components=1 -xzf /tmp/server.tar.gz -C "$dest"
+      rm -f /tmp/server.tar.gz /tmp/headers.txt
+    fi
+    echo "Installing the extensions in the volume cache..."
+    "$dest/bin/code-server" --extensions-download-dir /v/vscode-server/extensionsCache "$@"
+  ' _ "$commit" "$arch" "${ext_args[@]}" > "$WORK_DIR/vscode-cache.log" 2>&1; then
+    fail "headless fill failed, log: $WORK_DIR/vscode-cache.log"
+  fi
+  missing=$(vscode_cache_missing "$commit")
   if [ -n "$missing" ]; then
-    fail "still missing after ${VSCODE_TIMEOUT}s: $(tr '\n' ' ' <<< "$missing")"
+    fail "still missing after the fill: $(tr '\n' ' ' <<< "$missing")"
+    echo "     to fill it manually: open ${PREFIX}step-11 in VS Code (fresh container: Dev Containers: Rebuild Container), let the extensions load, then close the window"
     return 1
   fi
-  ok "VS Code $version server and extensions cached (${waited}s), you can close the VS Code window"
+  ok "VS Code $version server and ${#VSCODE_CACHE_EXTENSIONS[@]} extensions cached ($(( $(date +%s) - start ))s)"
 }
 
 check_leftovers() {

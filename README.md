@@ -10,7 +10,7 @@
 
 - Prepare the machine from `main` (about 10 minutes): `./bin/prepare-talk.sh`
   - checks the container engine, warms the Docker build cache of every step, of the image built live in step-10 and of the step-09 template, pulls `postgres:18`, reports leftover demo containers
-  - checks that the `vscode` volume holds the server of the installed VS Code and the extensions of the talk, and fills it when needed: VS Code opens `step-11` in a dev container, close the window once the script says so
+  - checks that the `vscode` volume holds the server of the installed VS Code and the extensions of the talk, and fills it when needed: a scratch container (no VS Code to open) downloads the current server and the extensions into the volume
   - the working tree is not touched (each step is exported with `git archive`)
   - the cache is per step: each set of features builds its own image layers, warming one step does not warm the others
   - any change to a step configuration (`.devcontainer/`) invalidates the cache of that step: `./bin/prepare-talk.sh step-NN`

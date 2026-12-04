@@ -12,6 +12,7 @@
   - checks the container engine, warms the Docker build cache of every step, of the image built live in step-10 and of the step-09 template, pulls `postgres:18`, reports leftover demo containers
   - checks that the `vscode` volume holds the server of the installed VS Code and the extensions of the talk, and fills it when needed: a scratch container (no VS Code to open) downloads the current server and the extensions into the volume
   - the working tree is not touched (each step is exported with `git archive`)
+  - the step branches are synced with `origin` first: missing local branches are created (e.g. `php/step-NN` on a fresh clone), the ones behind are fast-forwarded; a branch with local commits, or the checked-out one, is only reported
   - pins the feature versions in `.devcontainer/devcontainer-lock.json`, the lockfile VS Code reads at every open: without it a floating tag (`ghcr.io/devcontainers/features/java:1`) can resolve to another version than the warm-up and rebuild ~40 s of layers per step. Do not delete the file between the preparation and the talk; a full run rebuilds it with the versions of the day (it is gitignored: machine state, not talk content)
   - the cache is per step: each set of features builds its own image layers, warming one step does not warm the others
   - any change to a step configuration (`.devcontainer/`) invalidates the cache of that step: `./bin/prepare-talk.sh step-NN`

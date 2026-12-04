@@ -1,6 +1,7 @@
 #!/bin/bash
 # Prepares the demo machine before the talk:
 #   - checks the container engine (Rancher Desktop) and the tools,
+#   - creates the missing local step branches from origin and fast-forwards the ones behind it,
 #   - warms the Docker build cache of each step, of the image built live in step-10 and of the step-09 template,
 #   - pins the feature versions in `.devcontainer/devcontainer-lock.json`, the lockfile VS Code reads at
 #     every open, so that opening a step reuses the layers just warmed,
@@ -122,16 +123,33 @@ check_environment() {
     ok "dev container CLI in $NODE_CLI_IMAGE $("devcontainer_cli" --version 2>/dev/null)"
   fi
 
+  # The warm-up exports the local branches, and `git switch` on stage checks them out: they are created
+  # or fast-forwarded from origin, so that a change pushed from another machine is the one warmed and shown.
   info "Branches"
+  local current behind
+  current=$(git -C "$REPO_ROOT" branch --show-current)
   git -C "$REPO_ROOT" fetch -q origin || warn "git fetch failed, using local branches"
   for step in "${STEPS[@]}"; do
-    if ! git -C "$REPO_ROOT" rev-parse -q --verify "$step" > /dev/null; then
-      fail "$step: local branch not found"
-      FAILURES+=("$step")
+    if ! git -C "$REPO_ROOT" rev-parse -q --verify "refs/heads/$step" > /dev/null; then
+      if git -C "$REPO_ROOT" rev-parse -q --verify "refs/remotes/origin/$step" > /dev/null &&
+         git -C "$REPO_ROOT" branch -q --track "$step" "origin/$step"; then
+        ok "$step: local branch created from origin/$step"
+      else
+        fail "$step: branch not found, neither local nor on origin"
+        FAILURES+=("$step")
+      fi
       continue
     fi
     behind=$(git -C "$REPO_ROOT" rev-list --count "$step..origin/$step" 2>/dev/null || echo 0)
-    [ "$behind" -gt 0 ] && warn "$step is $behind commit(s) behind origin/$step (run bin/automatic-branches-pull.sh)"
+    [ "$behind" -gt 0 ] || continue
+    # fetch <branch>:<branch> only fast-forwards, and refuses the checked-out branch
+    if [ "$step" = "$current" ]; then
+      warn "$step is $behind commit(s) behind origin/$step and checked out: not updated (git pull, or run the script from main)"
+    elif git -C "$REPO_ROOT" fetch -q origin "$step:$step" 2> /dev/null; then
+      ok "$step: fast-forwarded to origin/$step ($behind commit(s))"
+    else
+      warn "$step is $behind commit(s) behind origin/$step and has local commits: not updated, the local branch is warmed"
+    fi
   done
 }
 
